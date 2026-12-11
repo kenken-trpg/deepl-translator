@@ -21,6 +21,18 @@ uv run deepl-translate input.docx -s DE --bilingual -o out_ja.txt
 uv run deepl-translate input.txt --dry-run          # API を呼ばず分割結果だけ確認
 ```
 
+## 用語の統一
+用語集（DeepL glossary）を使って翻訳する。TSV は `原語<TAB>訳語<TAB>備考`、`#` 行はコメント。翻訳ごとに作成し、終わったら削除します。
+```sh
+uv run deepl-translate input.pdf -s EN --glossary terms.tsv -o out_ja.txt
+```
+翻訳済みの訳文に置換ルールを当てる（API 不使用）。TSV は `誤<TAB>正<TAB>許容（カンマ区切り）<TAB>備考`。`誤` を `re:` で始めると正規表現になります。許容に挙げた語の中の `誤` は置換しません。
+```sh
+uv run deepl-postedit out_ja.txt -r rules.tsv -o out_ja_fixed.txt
+uv run deepl-postedit out_ja.txt -r rules.tsv --check   # 件数だけ表示
+```
+用語データは `local/`（git 管理外）に置く想定です。
+
 ## 貼り付け整形
 PDF からコピーした文章の不要な改行・行末ハイフネーションを除去（大文字始まりの独語複合語 `Max-\nPlanck` はハイフンを残す）。
 ```sh

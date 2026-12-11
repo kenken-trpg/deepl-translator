@@ -1,4 +1,4 @@
-"""DeepL API クライアント（/v2/translate）。"""
+"""DeepL API クライアント（/v2/translate, /v2/glossaries）。"""
 from __future__ import annotations
 
 import os
@@ -78,17 +78,26 @@ class DeepLTranslator:
         )
 
     def _post(self, body: dict) -> dict:
+        return self._request("POST", self.url, body)
+
+    def _api_url(self, path: str) -> str:
+        """/v2/translate と同じ階層の API URL（例: glossaries → .../v2/glossaries）。"""
+        return self.url.rsplit("/", 1)[0] + "/" + path
+
+    def _request(self, method: str, url: str, body: dict | None = None) -> dict:
         delay = 1.0
         for attempt in range(self.max_retries + 1):
             wait = delay
             try:
-                resp = self.session.post(self.url, json=body, timeout=self.timeout)
+                resp = self.session.request(method, url, json=body, timeout=self.timeout)
             except requests.RequestException as e:
                 if attempt == self.max_retries:
                     raise DeepLError(f"通信エラー: {e}") from e
             else:
-                if resp.status_code == 200:
+                if resp.status_code in (200, 201):
                     return resp.json()
+                if resp.status_code == 204:
+                    return {}
                 # 429: レート制限 / 5xx: 一時障害 → 指数バックオフで再試行
                 if resp.status_code not in (429, 500, 502, 503, 504) or attempt == self.max_retries:
                     raise DeepLError(_error_message(resp))
@@ -114,6 +123,7 @@ class DeepLTranslator:
         context: str | None = None,
         auto_context: bool = True,
         context_chars: int = DEFAULT_CONTEXT_CHARS,
+        glossary_id: str | None = None,
         progress: Callable[[int, int], None] | None = None,
     ) -> TranslationResult:
         """auto_context=True なら、直前チャンク末尾の数文を context として各チャンクに付ける。
@@ -125,6 +135,10 @@ class DeepLTranslator:
         base: dict = {"show_billed_characters": True}
         if formality:
             base["formality"] = formality
+        if glossary_id:
+            if not source_lang:
+                raise DeepLError("用語集を使うには原文言語（-s EN など）の指定が必要です")
+            base["glossary_id"] = glossary_id
 
         # (送信テキスト群, 追加パラメータ) のリスト
         requests_: list[tuple[list[str], dict]] = []
@@ -153,11 +167,42 @@ class DeepLTranslator:
         return TranslationResult(chunks, translations, detected, billed)
 
     def usage(self) -> dict:
-        url = self.url.rsplit("/", 1)[0] + "/usage"
-        resp = self.session.get(url, timeout=self.timeout)
-        if resp.status_code != 200:
-            raise DeepLError(_error_message(resp))
-        return resp.json()
+        return self._request("GET", self._api_url("usage"))
+
+    def create_glossary(self, name: str, source_lang: str, entries: list[tuple[str, str]]) -> str:
+        """用語集を作成して glossary_id を返す（/v2/glossaries、TSV 形式）。"""
+        body = {
+            "name": name,
+            "source_lang": source_lang.lower(),
+            "target_lang": TARGET_LANG.lower(),
+            "entries": entries_to_tsv(entries),
+            "entries_format": "tsv",
+        }
+        return self._request("POST", self._api_url("glossaries"), body)["glossary_id"]
+
+    def delete_glossary(self, glossary_id: str) -> None:
+        self._request("DELETE", self._api_url(f"glossaries/{glossary_id}"))
+
+
+def load_glossary(path) -> list[tuple[str, str]]:
+    """用語集 TSV（原語<TAB>訳語<TAB>備考…）を読む。`#` 行と空行は無視。原語の重複はエラー。"""
+    from pathlib import Path
+
+    entries: dict[str, str] = {}
+    for n, raw in enumerate(Path(path).read_text(encoding="utf-8").splitlines(), 1):
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        cols = [c.strip() for c in raw.split("\t")]
+        if len(cols) < 2 or not cols[0] or not cols[1]:
+            raise ValueError(f"{path}:{n}: 「原語<TAB>訳語」の形式ではありません: {raw!r}")
+        if cols[0] in entries:
+            raise ValueError(f"{path}:{n}: 原語が重複しています: {cols[0]!r}")
+        entries[cols[0]] = cols[1]
+    return list(entries.items())
+
+
+def entries_to_tsv(entries: list[tuple[str, str]]) -> str:
+    return "\n".join(f"{s}\t{t}" for s, t in entries)
 
 
 def build_context(user_context: str | None, previous_chunk: str | None, max_chars: int) -> str | None:

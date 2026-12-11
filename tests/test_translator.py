@@ -65,7 +65,7 @@ def test_retry_honors_retry_after(monkeypatch):
         return r
 
     responses = [response(429, {"Retry-After": "7"}), response(503), response(200)]
-    monkeypatch.setattr(tr.session, "post", lambda *a, **k: responses.pop(0))
+    monkeypatch.setattr(tr.session, "request", lambda *a, **k: responses.pop(0))
     assert tr.translate_texts(["Hi"], None) == [{"text": "JA"}]
     assert sleeps == [7.0, 2.0]  # 1 回目は Retry-After、2 回目は指数バックオフ（1→2 秒）
 
@@ -77,3 +77,28 @@ def test_user_agent_uses_package_version():
     expected = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text())["project"]["version"]
     tr = DeepLTranslator(auth_key="dummy:fx")
     assert tr.session.headers["User-Agent"] == f"deepl-translator/{expected}"
+
+
+def test_load_glossary(tmp_path):
+    import pytest
+
+    from deepl_translator.translator import entries_to_tsv, load_glossary
+
+    f = tmp_path / "g.tsv"
+    f.write_text("# c\nSkill\t技能\tnote\n\nSpirit\t精霊\n", encoding="utf-8")
+    entries = load_glossary(f)
+    assert entries == [("Skill", "技能"), ("Spirit", "精霊")]
+    assert entries_to_tsv(entries) == "Skill\t技能\nSpirit\t精霊"
+    f.write_text("Skill\t技能\nSkill\tスキル\n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_glossary(f)
+
+
+def test_glossary_requires_source_lang():
+    import pytest
+
+    from deepl_translator.translator import DeepLError
+
+    tr = DeepLTranslator(auth_key="dummy:fx")
+    with pytest.raises(DeepLError):
+        tr.translate_document_text("Hello.", source_lang=None, glossary_id="g")
