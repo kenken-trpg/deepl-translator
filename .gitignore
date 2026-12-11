@@ -8,3 +8,4 @@ CLAUDE.md
 .DS_Store
 dist/
 *.egg-info/
+local/

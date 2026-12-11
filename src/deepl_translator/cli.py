@@ -8,7 +8,43 @@ from pathlib import Path
 from .chunker import DEFAULT_MAX_CHARS, DEFAULT_MAX_REQUEST_BYTES, build_batches, split_into_chunks
 from .extract import extract_text
 from .shaper import deepl_web_url, shape_text
-from .translator import DEFAULT_CONTEXT_CHARS, SOURCE_LANGS, DeepLError, DeepLTranslator
+from .postedit import apply_rules, load_rules
+from .translator import DEFAULT_CONTEXT_CHARS, SOURCE_LANGS, DeepLError, DeepLTranslator, load_glossary
+
+
+def postedit_main(argv: list[str] | None = None) -> int:
+    """deepl-postedit: 訳文に置換ルール（TSV）を当てて訳語を統一する。"""
+    p = argparse.ArgumentParser(description="訳文の訳語を置換ルール（誤<TAB>正<TAB>許容）で統一します")
+    p.add_argument("input", type=Path, help="訳文のテキストファイル")
+    p.add_argument("-r", "--rules", type=Path, action="append", required=True, help="置換ルール TSV（複数指定可）")
+    p.add_argument("-o", "--output", type=Path, help="出力ファイル（省略時は標準出力）")
+    p.add_argument("--check", action="store_true", help="置換せず、該当件数だけ表示する")
+    args = p.parse_args(argv)
+
+    if args.output and args.output.resolve() == args.input.resolve():
+        print("入力と同じファイルには書き出せません（元の訳文を残すため）", file=sys.stderr)
+        return 1
+    try:
+        rules = [r for path in args.rules for r in load_rules(path)]
+    except (ValueError, OSError) as e:
+        print(f"ルール読み込みエラー: {e}", file=sys.stderr)
+        return 1
+    text = args.input.read_text(encoding="utf-8")
+    out, stats = apply_rules(text, rules)
+    total = 0
+    for rule, n in stats:
+        if n:
+            total += n
+            print(f"{n:>5}  {rule.wrong} → {rule.right}  ({rule.source})", file=sys.stderr)
+    print(f"合計 {total:,} 箇所 / ルール {len(rules)} 件", file=sys.stderr)
+    if args.check:
+        return 0
+    if args.output:
+        args.output.write_text(out, encoding="utf-8")
+        print(f"書き出し: {args.output}", file=sys.stderr)
+    else:
+        sys.stdout.write(out)
+    return 0
 
 
 def shape_main(argv: list[str] | None = None) -> int:
@@ -37,6 +73,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--context", help="翻訳の文脈ヒント（課金対象外）")
     p.add_argument("--no-auto-context", action="store_true", help="直前チャンクの自動 context 付与を無効化（複数チャンクをまとめて送信）")
     p.add_argument("--context-chars", type=int, default=DEFAULT_CONTEXT_CHARS, help="自動 context の最大文字数")
+    p.add_argument("--glossary", type=Path, help="DeepL 用語集にする TSV（原語<TAB>訳語）。-s の指定が必要")
     p.add_argument("--bilingual", action="store_true", help="原文と訳文を交互に出力")
     p.add_argument("--dry-run", action="store_true", help="API を呼ばずに抽出・分割結果だけ表示")
     p.add_argument("--dump-chunks", type=Path, help="分割結果をこのファイルに書き出す")
@@ -66,8 +103,23 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[{i}] {len(c):>5} chars | {c[:70]!r}")
         return 0
 
+    entries = None
+    if args.glossary:
+        if args.source == "auto":
+            print("--glossary を使うには -s EN / -s DE を指定してください", file=sys.stderr)
+            return 1
+        try:
+            entries = load_glossary(args.glossary)
+        except (ValueError, OSError) as e:
+            print(f"用語集読み込みエラー: {e}", file=sys.stderr)
+            return 1
+
+    glossary_id = None
     try:
         tr = DeepLTranslator()
+        if entries:
+            glossary_id = tr.create_glossary(f"deepl-translator {args.glossary.name}", args.source, entries)
+            print(f"用語集: {len(entries)} 語（{args.glossary}）", file=sys.stderr)
         result = tr.translate_document_text(
             text,
             source_lang=SOURCE_LANGS[args.source],
@@ -77,11 +129,18 @@ def main(argv: list[str] | None = None) -> int:
             context=args.context,
             auto_context=not args.no_auto_context,
             context_chars=args.context_chars,
+            glossary_id=glossary_id,
             progress=lambda n, t: print(f"  翻訳中 {n}/{t}", file=sys.stderr),
         )
     except DeepLError as e:
         print(e, file=sys.stderr)
         return 2
+    finally:
+        if glossary_id:
+            try:
+                tr.delete_glossary(glossary_id)
+            except DeepLError as e:
+                print(f"用語集の削除に失敗しました（{glossary_id}）: {e}", file=sys.stderr)
 
     out = result.bilingual() if args.bilingual else result.text
     if args.output:

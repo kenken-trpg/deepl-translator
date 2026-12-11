@@ -65,7 +65,7 @@ def test_retry_honors_retry_after(monkeypatch):
         return r
 
     responses = [response(429, {"Retry-After": "7"}), response(503), response(200)]
-    monkeypatch.setattr(tr.session, "post", lambda *a, **k: responses.pop(0))
+    monkeypatch.setattr(tr.session, "request", lambda *a, **k: responses.pop(0))
     assert tr.translate_texts(["Hi"], None) == [{"text": "JA"}]
     assert sleeps == [7.0, 2.0]  # 1 回目は Retry-After、2 回目は指数バックオフ（1→2 秒）
 
@@ -77,3 +77,106 @@ def test_user_agent_uses_package_version():
     expected = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text())["project"]["version"]
     tr = DeepLTranslator(auth_key="dummy:fx")
     assert tr.session.headers["User-Agent"] == f"deepl-translator/{expected}"
+
+
+def test_load_glossary(tmp_path):
+    import pytest
+
+    from deepl_translator.translator import entries_to_tsv, load_glossary
+
+    f = tmp_path / "g.tsv"
+    f.write_text("# c\nSkill\t技能\tnote\n\nSpirit\t精霊\n", encoding="utf-8")
+    entries = load_glossary(f)
+    assert entries == [("Skill", "技能"), ("Spirit", "精霊")]
+    assert entries_to_tsv(entries) == "Skill\t技能\nSpirit\t精霊"
+    f.write_text("Skill\t技能\nSkill\tスキル\n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_glossary(f)
+
+
+def test_glossary_requires_source_lang():
+    import pytest
+
+    from deepl_translator.translator import DeepLError
+
+    tr = DeepLTranslator(auth_key="dummy:fx")
+    with pytest.raises(DeepLError):
+        tr.translate_document_text("Hello.", source_lang=None, glossary_id="g")
+
+
+def test_load_glossary_rejects_empty(tmp_path):
+    import pytest
+
+    from deepl_translator.translator import load_glossary
+
+    f = tmp_path / "g.tsv"
+    f.write_text("# コメントだけ\n\n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_glossary(f)
+
+
+def test_create_glossary_does_not_retry_server_error(monkeypatch):
+    import pytest
+    import requests
+
+    from deepl_translator import translator as mod
+    from deepl_translator.translator import DeepLError
+
+    tr = DeepLTranslator(auth_key="dummy:fx")
+    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+
+    def response(status, body=b'{"glossary_id": "g1"}'):
+        r = requests.Response()
+        r.status_code = status
+        r._content = body
+        return r
+
+    # 429 は未処理なので再試行して成功する
+    responses = [response(429), response(201)]
+    monkeypatch.setattr(tr.session, "request", lambda *a, **k: responses.pop(0))
+    assert tr.create_glossary("n", "EN", [("Skill", "技能")]) == "g1"
+
+    # 5xx は作成済みかもしれないので 1 回で諦める
+    calls = []
+
+    def fail(*a, **k):
+        calls.append(1)
+        return response(503, b"{}")
+
+    monkeypatch.setattr(tr.session, "request", fail)
+    with pytest.raises(DeepLError, match="残っている場合"):
+        tr.create_glossary("n", "EN", [("Skill", "技能")])
+    assert len(calls) == 1
+
+    # 4xx は作成されていないので「残っている場合」の注意を出さない
+    monkeypatch.setattr(tr.session, "request", lambda *a, **k: response(456, b'{"message": "Too many glossaries"}'))
+    with pytest.raises(DeepLError) as ei:
+        tr.create_glossary("n", "EN", [("Skill", "技能")])
+    assert "残っている場合" not in str(ei.value) and "用語集の数" in str(ei.value)
+
+    # 接続後の通信エラーも再試行しない
+    calls.clear()
+
+    def read_timeout(*a, **k):
+        calls.append(1)
+        raise requests.ReadTimeout("timeout")
+
+    monkeypatch.setattr(tr.session, "request", read_timeout)
+    with pytest.raises(DeepLError):
+        tr.create_glossary("n", "EN", [("Skill", "技能")])
+    assert len(calls) == 1
+
+
+def test_error_message_456_distinguishes_glossary_limit():
+    import requests
+
+    from deepl_translator.translator import _error_message
+
+    def response(body):
+        r = requests.Response()
+        r.status_code = 456
+        r._content = body
+        return r
+
+    assert "用語集の数" in _error_message(response(b'{"message": "Too many glossaries"}'))
+    assert "文字数の上限" in _error_message(response(b'{"message": "Quota exceeded"}'))
