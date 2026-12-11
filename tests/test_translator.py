@@ -148,6 +148,12 @@ def test_create_glossary_does_not_retry_server_error(monkeypatch):
         tr.create_glossary("n", "EN", [("Skill", "技能")])
     assert len(calls) == 1
 
+    # 4xx は作成されていないので「残っている場合」の注意を出さない
+    monkeypatch.setattr(tr.session, "request", lambda *a, **k: response(456, b'{"message": "Too many glossaries"}'))
+    with pytest.raises(DeepLError) as ei:
+        tr.create_glossary("n", "EN", [("Skill", "技能")])
+    assert "残っている場合" not in str(ei.value) and "用語集の数" in str(ei.value)
+
     # 接続後の通信エラーも再試行しない
     calls.clear()
 
@@ -159,3 +165,18 @@ def test_create_glossary_does_not_retry_server_error(monkeypatch):
     with pytest.raises(DeepLError):
         tr.create_glossary("n", "EN", [("Skill", "技能")])
     assert len(calls) == 1
+
+
+def test_error_message_456_distinguishes_glossary_limit():
+    import requests
+
+    from deepl_translator.translator import _error_message
+
+    def response(body):
+        r = requests.Response()
+        r.status_code = 456
+        r._content = body
+        return r
+
+    assert "用語集の数" in _error_message(response(b'{"message": "Too many glossaries"}'))
+    assert "文字数の上限" in _error_message(response(b'{"message": "Quota exceeded"}'))
