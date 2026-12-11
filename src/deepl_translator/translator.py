@@ -84,14 +84,16 @@ class DeepLTranslator:
         """/v2/translate と同じ階層の API URL（例: glossaries → .../v2/glossaries）。"""
         return self.url.rsplit("/", 1)[0] + "/" + path
 
-    def _request(self, method: str, url: str, body: dict | None = None) -> dict:
+    def _request(self, method: str, url: str, body: dict | None = None, *, idempotent: bool = True) -> dict:
+        """idempotent=False（用語集の作成など）は、サーバー側で処理済みかもしれない失敗
+        （5xx・接続後の通信エラー）を再試行しない。429 と接続タイムアウトは未処理なので再試行する。"""
         delay = 1.0
         for attempt in range(self.max_retries + 1):
             wait = delay
             try:
                 resp = self.session.request(method, url, json=body, timeout=self.timeout)
             except requests.RequestException as e:
-                if attempt == self.max_retries:
+                if attempt == self.max_retries or not (idempotent or isinstance(e, requests.ConnectTimeout)):
                     raise DeepLError(f"通信エラー: {e}") from e
             else:
                 if resp.status_code in (200, 201):
@@ -99,7 +101,8 @@ class DeepLTranslator:
                 if resp.status_code == 204:
                     return {}
                 # 429: レート制限 / 5xx: 一時障害 → 指数バックオフで再試行
-                if resp.status_code not in (429, 500, 502, 503, 504) or attempt == self.max_retries:
+                retryable = (429, 500, 502, 503, 504) if idempotent else (429,)
+                if resp.status_code not in retryable or attempt == self.max_retries:
                     raise DeepLError(_error_message(resp))
                 wait = _retry_after(resp) or delay
             time.sleep(wait)
@@ -178,7 +181,13 @@ class DeepLTranslator:
             "entries": entries_to_tsv(entries),
             "entries_format": "tsv",
         }
-        return self._request("POST", self._api_url("glossaries"), body)["glossary_id"]
+        try:
+            return self._request("POST", self._api_url("glossaries"), body, idempotent=False)["glossary_id"]
+        except DeepLError as e:
+            raise DeepLError(
+                f"用語集の作成に失敗しました: {e}\n"
+                "（作成済みのまま残っている場合があります。DeepL の用語集一覧で確認してください）"
+            ) from e
 
     def delete_glossary(self, glossary_id: str) -> None:
         self._request("DELETE", self._api_url(f"glossaries/{glossary_id}"))
@@ -198,6 +207,8 @@ def load_glossary(path) -> list[tuple[str, str]]:
         if cols[0] in entries:
             raise ValueError(f"{path}:{n}: 原語が重複しています: {cols[0]!r}")
         entries[cols[0]] = cols[1]
+    if not entries:
+        raise ValueError(f"{path}: 用語が 1 件もありません")
     return list(entries.items())
 
 

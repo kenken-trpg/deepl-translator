@@ -102,3 +102,60 @@ def test_glossary_requires_source_lang():
     tr = DeepLTranslator(auth_key="dummy:fx")
     with pytest.raises(DeepLError):
         tr.translate_document_text("Hello.", source_lang=None, glossary_id="g")
+
+
+def test_load_glossary_rejects_empty(tmp_path):
+    import pytest
+
+    from deepl_translator.translator import load_glossary
+
+    f = tmp_path / "g.tsv"
+    f.write_text("# コメントだけ\n\n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_glossary(f)
+
+
+def test_create_glossary_does_not_retry_server_error(monkeypatch):
+    import pytest
+    import requests
+
+    from deepl_translator import translator as mod
+    from deepl_translator.translator import DeepLError
+
+    tr = DeepLTranslator(auth_key="dummy:fx")
+    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+
+    def response(status, body=b'{"glossary_id": "g1"}'):
+        r = requests.Response()
+        r.status_code = status
+        r._content = body
+        return r
+
+    # 429 は未処理なので再試行して成功する
+    responses = [response(429), response(201)]
+    monkeypatch.setattr(tr.session, "request", lambda *a, **k: responses.pop(0))
+    assert tr.create_glossary("n", "EN", [("Skill", "技能")]) == "g1"
+
+    # 5xx は作成済みかもしれないので 1 回で諦める
+    calls = []
+
+    def fail(*a, **k):
+        calls.append(1)
+        return response(503, b"{}")
+
+    monkeypatch.setattr(tr.session, "request", fail)
+    with pytest.raises(DeepLError, match="残っている場合"):
+        tr.create_glossary("n", "EN", [("Skill", "技能")])
+    assert len(calls) == 1
+
+    # 接続後の通信エラーも再試行しない
+    calls.clear()
+
+    def read_timeout(*a, **k):
+        calls.append(1)
+        raise requests.ReadTimeout("timeout")
+
+    monkeypatch.setattr(tr.session, "request", read_timeout)
+    with pytest.raises(DeepLError):
+        tr.create_glossary("n", "EN", [("Skill", "技能")])
+    assert len(calls) == 1
